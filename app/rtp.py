@@ -13,6 +13,12 @@ Wire formats
 * Feedback packet (custom, on a separate UDP socket): magic b"NACK" +
   4-byte sender ssrc + 2-byte big-endian missing sequence number +
   2-byte group index.
+* Closing control packet (one per UDP segment at most, never fault-tabled):
+  b"CTRLM" travels sender -> proxy -> receiver on the media path and
+  b"CTRLF" travels receiver -> proxy -> sender on the feedback path. The
+  proxy holds a control packet until every already-scheduled delayed forward
+  on that path has left, so it is a barrier for "all in-flight packets
+  processed".
 """
 
 from __future__ import annotations
@@ -28,6 +34,8 @@ RTP_VERSION = 2
 RTP_HEADER_LEN = 12
 NACK_MAGIC = b"NACK"
 NACK_LEN = 12
+CLOSING_MEDIA = b"CTRLM"  # sender -> proxy -> receiver (media path)
+CLOSING_FEEDBACK = b"CTRLF"  # receiver -> proxy -> sender (feedback path)
 SEQ_MOD = 1 << 16
 SEQ_MASK = SEQ_MOD - 1
 GROUP_SIZE = 4

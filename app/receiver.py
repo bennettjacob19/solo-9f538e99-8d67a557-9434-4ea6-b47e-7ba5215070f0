@@ -12,6 +12,10 @@ Behaviour per group of four original packets:
   send) with the still-missing numbers flagged;
 * delivered groups are frozen: late packets afterwards are logged but never
   rewrite a completed delivery;
+* when the last group is delivered the receiver emits one closing control
+  packet on the feedback path (``CTRLF``); when the matching closing packet
+  arrives on the media path (``CTRLM``) the media segment has been drained of
+  every delayed/in-flight packet and ``drained`` is set;
 * all sequence arithmetic handles the 16-bit wrap-around.
 """
 
@@ -23,6 +27,8 @@ from dataclasses import dataclass, field
 
 from .ports import udp_socket
 from .rtp import (
+    CLOSING_FEEDBACK,
+    CLOSING_MEDIA,
     GROUP_SIZE,
     NACK_LEN,
     PT_FEC,
@@ -66,6 +72,10 @@ class ReceiverStats:
     groups_delivered_complete: int = 0
     groups_delivered_incomplete: int = 0
     late_packets_ignored: int = 0
+    late_originals_received: int = 0
+    late_retransmissions_received: int = 0
+    closing_control_packets_sent: int = 0  # out on the feedback path (max 1)
+    closing_control_packets_received: int = 0  # in on the media path (max 1)
 
 
 class _MediaListener(asyncio.DatagramProtocol):
@@ -99,6 +109,11 @@ class Receiver:
     listener: _MediaListener | None = None
     transport: object = None
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set once the closing control packet has traversed the whole media path,
+    # i.e. every delayed/in-flight packet scheduled during this run has been
+    # forwarded and processed. The runner ends the run on this event.
+    drained: asyncio.Event = field(default_factory=asyncio.Event)
+    _closing_feedback_sent: bool = False
     _deadline_handles: dict[int, asyncio.TimerHandle] = field(default_factory=dict)
     _last_detect_handles: dict[int, asyncio.TimerHandle] = field(default_factory=dict)
     _tasks: list[asyncio.Task] = field(default_factory=list)
@@ -114,6 +129,9 @@ class Receiver:
         return asyncio.get_running_loop().time()
 
     def _send_nack(self, group: int, seq: int) -> None:
+        if self._closing_feedback_sent:
+            # No feedback may follow the closing control packet.
+            return
         if seq in self.groups[group].nacked:
             return
         pkt = build_nack(self.ssrc, seq, group)
@@ -208,6 +226,25 @@ class Receiver:
                 "items": items,
             }
         )
+        if len(self._delivered_groups()) == self.num_groups:
+            self._send_closing_feedback()
+
+    def _delivered_groups(self) -> set[int]:
+        return {g for g, st in self.groups.items() if st.delivered}
+
+    def _send_closing_feedback(self) -> None:
+        """Arm the closing control packet on the feedback path.
+
+        It leaves the receiver only once (no other NACK is in flight from our
+        side); the proxy then holds it until all delayed feedback has been
+        forwarded. The run is not over before the sender has handled it.
+        """
+        if self._closing_feedback_sent:
+            return
+        self._closing_feedback_sent = True
+        with contextlib.suppress(OSError):
+            self.fb_sock.sendto(CLOSING_FEEDBACK, self.proxy_feedback_addr)
+        self.stats.closing_control_packets_sent += 1
 
     # --------------------------------------------------------------- deadlines
     def _on_last_detect(self, group: int) -> None:
@@ -261,6 +298,10 @@ class Receiver:
 
         if st.delivered:
             self.stats.late_packets_ignored += 1
+            if pkt.payload_type == PT_RETX:
+                self.stats.late_retransmissions_received += 1
+            else:
+                self.stats.late_originals_received += 1
             self._emit_late(pkt, now)
             return
 
@@ -342,10 +383,25 @@ class Receiver:
                 await worker
             self._tasks.clear()
 
+    def _on_closing_media(self) -> None:
+        """Closing media packet arrived: the media path is fully drained.
+
+        The proxy forwards it only after every delayed forward already
+        scheduled on that segment has left, and the receiver's queue is FIFO,
+        so all in-flight media (including the late packet) has been handled.
+        """
+        if self.drained.is_set():
+            return
+        self.stats.closing_control_packets_received += 1
+        self.drained.set()
+
     async def _worker(self) -> None:
         assert self.listener is not None
         while True:
             data = await self.listener.queue.get()
+            if data == CLOSING_MEDIA:
+                self._on_closing_media()
+                continue
             if len(data) >= NACK_LEN:
                 try:
                     pkt = parse_rtp(data)

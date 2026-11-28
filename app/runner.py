@@ -3,6 +3,14 @@
 Wires sender -> fault-injecting proxy -> receiver over real UDP sockets,
 runs the timed scenario, and streams structured events to the caller. Only
 the proxy ever sees the fault configuration.
+
+The run does not end on a fixed timer. Once both groups are delivered the
+receiver sends one closing control packet on the feedback path; the sender
+handles any NACK still in flight before it releases the closing control
+packet on the media path; the proxy delays both until its delayed-forward
+queues are empty; and the receiver ends the run when the closing media packet
+arrives. A deadline-derived upper bound remains only as a safety net for a
+receiver that never delivers at all.
 """
 
 from __future__ import annotations
@@ -20,6 +28,12 @@ from .rtp import seq_add
 from .sender import SSRC, start_sender
 
 HOST = "127.0.0.1"
+# Safety net: wait this much beyond the modelled worst case before giving up
+# on a receiver that never reported both groups delivered.
+HARD_STOP_SLACK_S = 1.0
+# Poll interval used after both groups are delivered so the drained flag is
+# noticed promptly even when no further event is emitted.
+DRAINED_POLL_S = 0.005
 
 
 def _sse(payload: dict) -> str:
@@ -98,13 +112,18 @@ async def run_stream(req: TestRequest) -> AsyncIterator[str]:
     last_group_start_ms = (
         (NUM_GROUPS - 1) * GROUP_SIZE * req.original_interval_ms
     )
-    end_at = (
+    # Modelled worst case: last group's deadline plus the largest one-way
+    # delay any path can add, plus one feedback+repair round trip.
+    relay_delay_ms = max(req.feedback_one_way_ms, req.repair_one_way_ms)
+    hard_stop_at = (
         t0
         + (
             last_group_start_ms
             + req.group_deadline_ms
             + max_fault_delay_ms
+            + 2 * relay_delay_ms
             + 120
+            + HARD_STOP_SLACK_S * 1000
         )
         / 1000.0
     )
@@ -133,30 +152,41 @@ async def run_stream(req: TestRequest) -> AsyncIterator[str]:
     receiver_task = asyncio.create_task(receiver.run())
 
     delivered_groups: set[int] = set()
+
+    async def next_event(timeout: float) -> dict | None:
+        try:
+            return await asyncio.wait_for(events.get(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    drained = False
     try:
         while True:
-            remaining = end_at - loop.time()
+            remaining = hard_stop_at - loop.time()
             if remaining <= 0:
                 break
-            try:
-                event = await asyncio.wait_for(
-                    events.get(), timeout=remaining
-                )
-            except asyncio.TimeoutError:
+            both_delivered = len(delivered_groups) == NUM_GROUPS
+            # Before both groups are delivered, wait for the next event;
+            # afterwards poll so the drained flag is noticed promptly even
+            # when nothing further is emitted.
+            event = await next_event(
+                min(remaining, DRAINED_POLL_S) if both_delivered else remaining
+            )
+            if event is not None:
+                if event.get("type") == "group_delivered":
+                    delivered_groups.add(event["group"])
+                yield _sse(event)
+            if both_delivered and receiver.drained.is_set():
+                drained = True
                 break
+        # Collect anything emitted right behind the closing packet before the
+        # stream is torn down.
+        while not events.empty():
+            event = events.get_nowait()
             if event.get("type") == "group_delivered":
                 delivered_groups.add(event["group"])
-                if len(delivered_groups) == NUM_GROUPS:
-                    # Everything that will be delivered has been delivered;
-                    # the late-packet tail is still observed below.
-                    sender.request_stop()
             yield _sse(event)
     finally:
-        # Drain anything already queued (e.g. the late packet that lands
-        # right around the run end), then tear everything down.
-        while not events.empty():
-            yield _sse(events.get_nowait())
-
         sender.request_stop()
         receiver.request_stop()
         for t in (sender_task, receiver_task):
@@ -171,6 +201,7 @@ async def run_stream(req: TestRequest) -> AsyncIterator[str]:
 
     summary = {
         "type": "run_finished",
+        "ended_by": "drained" if drained else "deadline",
         "sender": {
             "original_packets_sent": sender.stats.original_packets_sent,
             "repair_packets_sent": sender.stats.repair_packets_sent,
@@ -182,6 +213,14 @@ async def run_stream(req: TestRequest) -> AsyncIterator[str]:
         "proxy": proxy.stats.__dict__,
         "feedback_packets_sent": receiver.stats.nacks_sent,
         "repair_packets_sent_actual": sender.stats.repair_packets_sent,
+        "closing_control_packets_sent": {
+            "media": sender.stats.closing_control_packets_sent,
+            "feedback": receiver.stats.closing_control_packets_sent,
+            "total": (
+                sender.stats.closing_control_packets_sent
+                + receiver.stats.closing_control_packets_sent
+            ),
+        },
     }
     yield _sse(summary)
     yield _sse({"type": "stream_end"})

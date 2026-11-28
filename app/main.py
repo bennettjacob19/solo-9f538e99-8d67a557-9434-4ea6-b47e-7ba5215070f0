@@ -5,7 +5,10 @@ Endpoints
 * ``GET  /``        minimal browser form to build and run a scenario;
 * ``GET  /docs``    Swagger UI (auto-generated);
 * ``POST /run``     execute a scenario, returns Server-Sent Events with
-                    per-packet / per-group events and a final summary;
+                    per-packet / per-group events and a final summary; the
+                    stream ends on transfer progress (both groups delivered
+                    and every in-flight packet processed), not on a fixed
+                    duration;
 * ``GET  /health``  liveness probe.
 """
 
@@ -23,7 +26,8 @@ app = FastAPI(
     description=(
         "真实 UDP 链路：发送端 -> 故障注入转发端 -> 接收端。"
         "两组各四包，支持 NACK 重传或 XOR 冗余，按组按序、150ms 截止交付，"
-        "事件以 SSE 流式返回。"
+        "事件以 SSE 流式返回。两组成交且计划内发包和在途报文处理完毕后立即"
+        "收尾并返回结束统计（每条 UDP 链路最多加发一个收尾控制包）。"
     ),
 )
 

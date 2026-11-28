@@ -5,6 +5,12 @@ retransmits when the receiver's feedback asks for a sequence number, and at
 most one extra media packet per group is allowed (retransmission and
 redundancy share that budget). In ``red`` mode it proactively emits one XOR
 FEC packet per group instead.
+
+After the receiver reports both groups delivered, the sender still finishes
+its planned send window, handles every in-flight NACK (all of them arrive
+before the feedback closing packet), and then emits one closing control
+packet on the media path (``CTRLM``). Closing packets are not media and do
+not consume the per-group budget.
 """
 
 from __future__ import annotations
@@ -15,6 +21,8 @@ from dataclasses import dataclass, field
 
 from .ports import udp_socket
 from .rtp import (
+    CLOSING_FEEDBACK,
+    CLOSING_MEDIA,
     GROUP_SIZE,
     PT_RETX,
     build_fec,
@@ -27,6 +35,7 @@ from .rtp import (
 
 SSRC = 0xC0FFEE
 CLOCK_STEP = 320  # 20 ms of a 16 kHz clock, used as RTP timestamp step
+CLOSING_GUARD_S = 0.02  # one tick behind the planned window, keeps ordering
 
 
 @dataclass
@@ -36,6 +45,7 @@ class SenderStats:
     nacks_received: int = 0
     nacks_ignored_budget: int = 0
     nacks_ignored_unknown: int = 0
+    closing_control_packets_sent: int = 0  # out on the media path (max 1)
 
 
 class _NackListener(asyncio.DatagramProtocol):
@@ -65,6 +75,9 @@ class Sender:
     _retx_seqs: set[int] = field(default_factory=set)
     _tasks: list[asyncio.Task] = field(default_factory=list)
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
+    _closing_received: asyncio.Event = field(default_factory=asyncio.Event)
+    _closing_sent: bool = False
+    _last_planned_send_at: float = 0.0
     listener: _NackListener | None = None
     listener_transport: object = None
     fb_sock: object | None = None
@@ -184,7 +197,22 @@ class Sender:
                 data = await asyncio.wait_for(self.listener.queue.get(), 0.05)
             except asyncio.TimeoutError:
                 continue
+            if data == CLOSING_FEEDBACK:
+                # The proxy only releases this after every delayed NACK already
+                # on the feedback path has been forwarded, so all in-flight
+                # feedback has been handled (and its repair sent) by now.
+                self._closing_received.set()
+                continue
             self._handle_nack(data, asyncio.get_running_loop().time())
+
+    def _send_closing_media(self) -> None:
+        """Send the single closing control packet on the media path."""
+        if self._closing_sent:
+            return
+        self._closing_sent = True
+        with contextlib.suppress(OSError):
+            self.media_sock.sendto(CLOSING_MEDIA, self.proxy_media_addr)
+        self.stats.closing_control_packets_sent += 1
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
@@ -197,24 +225,24 @@ class Sender:
                 fec_at = scheduled_at + self.interval_s
                 loop.call_at(fec_at, self._send_fec, i // GROUP_SIZE, fec_at)
 
-        if self.mode != "nack":
-            # Redundancy mode never listens for feedback: wait out the
-            # scheduled send window (last FEC, one interval after last
-            # original) and return naturally.
-            last_send = self.t0 + n * self.interval_s
-            try:
-                await asyncio.wait_for(
-                    self._stop.wait(),
-                    timeout=max(last_send - loop.time(), 0.05),
-                )
-            except asyncio.TimeoutError:
-                return
-            return
+        self._last_planned_send_at = (
+            self.t0 + n * self.interval_s
+            if self.mode == "red"
+            else self.t0 + (n - 1) * self.interval_s
+        )
 
         worker = asyncio.create_task(self._nack_worker())
         self._tasks.append(worker)
         try:
-            await self._stop.wait()
+            # Every run, in both repair modes, is closed by the receiver once
+            # both groups have been delivered. Waiting for that barrier means
+            # the in-flight NACKs and the repairs they triggered are all
+            # handled before the closing media packet leaves the sender.
+            await self._closing_received.wait()
+            delay_s = self._last_planned_send_at + CLOSING_GUARD_S - loop.time()
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
+            self._send_closing_media()
         finally:
             worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
